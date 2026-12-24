@@ -1,5 +1,5 @@
-name = "kontaplus-api"
-main = "src/worker.js"
+name = "kontaplus"
+main = "worker.js"
 compatibility_date = "2026-12-24"
 
 [[d1_databases]]
