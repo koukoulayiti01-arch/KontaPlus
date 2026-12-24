@@ -1,0 +1,12 @@
+name = "kontaplus-api"
+main = "src/worker.js"
+compatibility_date = "2026-12-24"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kontaplus-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+FIREBASE_PROJECT_ID = "labea-sa"
+ALLOWED_ORIGINS = "https://kontaplushaiti.netlify.app,https://labeaenskripsyon.netlify.app"
