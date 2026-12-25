@@ -1,3 +1,5 @@
+
+
 const APP_NAME = "KontaPlus";
 const ROLE = {
   ROOT: "root",
@@ -1132,35 +1134,52 @@ function base64Url(bytes) {
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-async function getGoogleAccessToken(env) {
-  if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
-    throw new Error("Sekrè service account yo pa konfigire.");
+function getFirebaseServiceAccount(env) {
+  // Sipòte Secret JSON FIREBASE_SERVICE_ACCOUNT ak ansyen Secrets separe yo.
+  let account = null;
+  if (env.FIREBASE_SERVICE_ACCOUNT) {
+    try {
+      account = typeof env.FIREBASE_SERVICE_ACCOUNT === "string"
+        ? JSON.parse(env.FIREBASE_SERVICE_ACCOUNT)
+        : env.FIREBASE_SERVICE_ACCOUNT;
+    } catch {
+      throw new Error("FIREBASE_SERVICE_ACCOUNT pa yon JSON service account valab.");
+    }
   }
+  const clientEmail = cleanText(account?.client_email || env.FIREBASE_CLIENT_EMAIL, 255);
+  const privateKey = account?.private_key || env.FIREBASE_PRIVATE_KEY;
+  if (!clientEmail || typeof privateKey !== "string" || !privateKey.includes("PRIVATE KEY")) {
+    throw new Error("Secret FIREBASE_SERVICE_ACCOUNT la dwe genyen client_email ak private_key.");
+  }
+  if (account?.project_id && env.FIREBASE_PROJECT_ID && account.project_id !== env.FIREBASE_PROJECT_ID) {
+    throw new Error("Service Account la pa soti nan FIREBASE_PROJECT_ID ki konfigire a.");
+  }
+  return { clientEmail, privateKey };
+}
 
+async function getGoogleAccessToken(env) {
+  const serviceAccount = getFirebaseServiceAccount(env);
   const encode = obj => base64Url(new TextEncoder().encode(JSON.stringify(obj)));
   const iat = Math.floor(Date.now() / 1000);
   const unsigned = `${encode({ alg: "RS256", typ: "JWT" })}.${encode({
-    iss: env.FIREBASE_CLIENT_EMAIL,
+    iss: serviceAccount.clientEmail,
     scope: "https://www.googleapis.com/auth/identitytoolkit",
     aud: "https://oauth2.googleapis.com/token",
     iat,
     exp: iat + 3600
   })}`;
-
-  const pem = env.FIREBASE_PRIVATE_KEY
+  const pem = serviceAccount.privateKey
     .replace(/\\n/g, "\n")
-    .replace(/-----[^-]+-----/g, "")
+    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
+    .replace(/-----END PRIVATE KEY-----/g, "")
     .replace(/\s/g, "");
-
   const key = await crypto.subtle.importKey(
     "pkcs8", decodeBase64(pem),
     { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]
   );
-
   const signature = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned)
   );
-
   const response = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -1169,15 +1188,18 @@ async function getGoogleAccessToken(env) {
       assertion: `${unsigned}.${base64Url(signature)}`
     })
   });
-
-  if (!response.ok) throw new Error("Koneksyon service account la echwe.");
-  return (await response.json()).access_token;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.access_token) {
+    throw new Error("Koneksyon Service Account Firebase la echwe.");
+  }
+  return data.access_token;
 }
 
 async function firebaseAccounts(env, suffix, body) {
+  if (!env.FIREBASE_PROJECT_ID) throw new Error("FIREBASE_PROJECT_ID pa konfigire.");
   const accessToken = await getGoogleAccessToken(env);
   const response = await fetch(
-    `https://identitytoolkit.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/accounts${suffix}`,
+    `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(env.FIREBASE_PROJECT_ID)}/accounts${suffix}`,
     {
       method: "POST",
       headers: {
@@ -1187,11 +1209,24 @@ async function firebaseAccounts(env, suffix, body) {
       body: JSON.stringify(body)
     }
   );
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(`Kont lan pa kreye: ${data.error?.message || response.status}`);
+    throw new Error(`Operasyon Firebase la echwe: ${data.error?.message || response.status}`);
   }
   return data;
+}
+
+async function verifyFirebaseAccountMatches(env, firebaseUid, email) {
+  const data = await firebaseAccounts(env, ":lookup", { localId: [firebaseUid] });
+  const account = Array.isArray(data.users) ? data.users[0] : null;
+  if (!account || account.localId !== firebaseUid) {
+    throw new Error("UID Firebase sa a pa koresponn ak yon kont ki egziste.");
+  }
+  if (String(account.email || "").trim().toLowerCase() !== email) {
+    throw new Error("Imèl la pa koresponn ak UID Firebase ou bay la.");
+  }
+  if (account.disabled) throw new Error("Kont Firebase sa a dezaktive.");
+  return account;
 }
 
 /* =========================
@@ -1214,8 +1249,8 @@ async function createUser(request, env, actor) {
 
   const password = String(body.password || "");
 
-  if (!email || !name || !role) {
-    return error("email, name ak role obligatwa.");
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !name || !role) {
+    return error("Bay yon imèl valab, non ak wòl.");
   }
 
   if (!firebaseUid && password.length < 8) {
@@ -1295,6 +1330,17 @@ async function createUser(request, env, actor) {
     body.timezone || "America/Port-au-Prince",
     100
   );
+  try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); }
+  catch { return error("Timezone la pa valab."); }
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+  for (const field of ["access_start_date", "access_end_date"]) {
+    if (body[field] && (!datePattern.test(body[field]) || !isRealDay(body[field]))) return error(`Dat ${field} la pa valab.`);
+  }
+  if (body.access_start_date && body.access_end_date && body.access_end_date < body.access_start_date) return error("Dat fen aksè a pa kapab vini anvan dat kòmansman an.");
+  const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  for (const field of ["daily_start_time", "daily_end_time"]) {
+    if (body[field] && !timePattern.test(body[field])) return error(`Lè ${field} la pa valab.`);
+  }
 
   // Kreye kont Firebase la sèlman apre tout verifikasyon yo pase.
   let createdAccount = false;
@@ -1305,6 +1351,9 @@ async function createUser(request, env, actor) {
     });
     firebaseUid = account.localId;
     createdAccount = true;
+  } else {
+    // Verifye UID ak imèl la sou Firebase anvan kreye pwofil D1 la.
+    await verifyFirebaseAccountMatches(env, firebaseUid, email);
   }
 
   try {
@@ -1443,6 +1492,10 @@ async function updateUser(request, env, actor, userId) {
     );
   }
 
+  if (newRole !== ROLE.ROOT && !newBusinessId) {
+    return error("Yon itilizatè ki pa Root dwe gen yon business_id.");
+  }
+
   if (
     newBusinessId &&
     newRole !== ROLE.ROOT
@@ -1471,11 +1524,20 @@ async function updateUser(request, env, actor, userId) {
   ];
 
   const values = {};
-
-  for (const field of allowedFields) {
-    if (body[field] !== undefined) {
-      values[field] = body[field];
-    }
+  for (const field of allowedFields) if (body[field] !== undefined) values[field] = body[field];
+  if (values.status !== undefined && !["active", "inactive"].includes(values.status)) return error("Estati itilizatè a dwe active oswa inactive.");
+  const startDate = values.access_start_date ?? target.access_start_date;
+  const endDate = values.access_end_date ?? target.access_end_date;
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+  for (const [field, value] of [["access_start_date", startDate], ["access_end_date", endDate]]) {
+    if (value && (!datePattern.test(value) || !isRealDay(value))) return error(`Dat ${field} la pa valab.`);
+  }
+  if (startDate && endDate && endDate < startDate) return error("Dat fen aksè a pa kapab vini anvan dat kòmansman an.");
+  const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  for (const field of ["daily_start_time", "daily_end_time"]) if (values[field] && !timePattern.test(values[field])) return error(`Lè ${field} la pa valab.`);
+  if (values.timezone !== undefined) {
+    try { new Intl.DateTimeFormat("en-US", { timeZone: values.timezone }); }
+    catch { return error("Timezone la pa valab."); }
   }
 
   if (body.permissions !== undefined) {
