@@ -446,7 +446,7 @@ function getLocalDateTime(timezone = "America/Port-au-Prince") {
    DAT: DONE YO SERE AN UTC, JOU YO SE JOU LOKAL
 ========================= */
 
-const MAX_BACKDATE_DAYS = 7; // konbyen jou yon lavant offline ka an reta
+const MAX_BACKDATE_DAYS = 30; // konbyen jou yon lavant offline ka an reta
 
 function isRealDay(day) {
   const d = new Date(`${day}T00:00:00Z`);
@@ -483,14 +483,51 @@ function rangeBound(value, end, timezone = "America/Port-au-Prince") {
 
 // Dat yon lavant: ISO ak zòn tan, ni nan tan kap vini, ni twò ansyen.
 function parseSaleDate(value) {
-  if (!value) return nowISO();
-  const text = String(value);
-  const match = text.match(/^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/);
-  const time = match && isRealDay(match[1]) ? Date.parse(text) : NaN;
-  const age = Date.now() - time;
-  if (Number.isNaN(time) || age < -5 * 60000 || age > MAX_BACKDATE_DAYS * 86400000) {
-    throw new Error("Dat lavant lan pa valab.");
+  // Aksepte fòma ISO UTC, dat lokal Ayiti, dat senp, oswa timestamp.
+  // Tout rezilta yo estoke kòm ISO UTC; limit 30 jou yo toujou aplike.
+  if (value === null || value === undefined || value === "") return nowISO();
+
+  let time = NaN;
+  const timezone = "America/Port-au-Prince";
+
+  if (typeof value === "number" && Number.isFinite(value)) {
+    // Timestamp an segonn oswa milisgond.
+    time = new Date(value < 1e12 ? value * 1000 : value).getTime();
+  } else {
+    const raw = String(value).trim();
+
+    // YYYY-MM-DD: konsidere l kòm dat lokal Ayiti, midi.
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw) && isRealDay(raw)) {
+      time = Date.parse(localToUtc(raw, "12:00:00.000", timezone));
+    }
+    // Dat/è lokal san timezone: entèprete l nan America/Port-au-Prince.
+    else {
+      const localMatch = raw.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2})(\.\d{1,3})?)?$/);
+      if (localMatch && isRealDay(localMatch[1])) {
+        const seconds = localMatch[3] || "00";
+        const millis = (localMatch[4] || ".000").slice(1).padEnd(3, "0");
+        const localTime = `${localMatch[2]}:${seconds}.${millis}`;
+        time = Date.parse(localToUtc(localMatch[1], localTime, timezone));
+      } else {
+        // ISO datetime ki gen Z oswa offset.
+        const isoMatch = raw.match(/^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/i);
+        if (isoMatch && isRealDay(isoMatch[1])) time = Date.parse(raw);
+      }
+    }
   }
+
+  if (!Number.isFinite(time)) {
+    throw new Error("Dat lavant lan pa rekonèt. Fòma aksepte: ISO, YYYY-MM-DD, oswa dat/è lokal.");
+  }
+
+  const age = Date.now() - time;
+  if (age < -5 * 60000) {
+    throw new Error("Dat lavant lan twò lwen nan lavni. Verifye dat ak lè telefòn nan.");
+  }
+  if (age > MAX_BACKDATE_DAYS * 86400000) {
+    throw new Error(`Dat lavant lan depase limit ${MAX_BACKDATE_DAYS} jou pou senkronizasyon.`);
+  }
+
   return new Date(time).toISOString();
 }
 
@@ -3045,8 +3082,21 @@ async function createTransaction(request, env, profile) {
     );
   }
 
+  const header = cleanText(request.headers.get("X-Mutation-ID"), 128);
+  const mutationKey = header ? `trans:${businessId}:${header}` : null;
+
+  if (mutationKey) {
+    const done = await env.DB.prepare(
+      "SELECT record_key FROM kp_sync_events WHERE mutation_id = ?"
+    ).bind(mutationKey).first();
+    if (done) return json({ ok: true, duplicate: true, transaction: { id: done.record_key } });
+  }
+
   const id = makeId("trans");
   const timestamp = nowISO();
+
+  // Tranzaksyon offline kenbe dat li te fèt la.
+  const createdAt = body.date ? parseSaleDate(body.date) : timestamp;
 
   const statements = [env.DB.prepare(`
     INSERT INTO kp_transactions (
@@ -3069,7 +3119,7 @@ async function createTransaction(request, env, profile) {
     cleanText(body.description, 500),
     cleanText(body.reference, 120) || null,
     profile.firebase_uid,
-    timestamp,
+    createdAt,
     timestamp
   ),
   auditStatement(
@@ -3080,6 +3130,8 @@ async function createTransaction(request, env, profile) {
     id,
     { type, amount }
   )];
+
+  if (mutationKey) statements.push(syncMark(env, mutationKey, businessId, profile, "transactions", id));
 
   await env.DB.batch(statements);
 
@@ -3782,6 +3834,104 @@ async function listStockMoves(env, profile, url) {
 }
 
 /* =========================
+   PEMAN KREDI, BRANDING, AUDIT
+========================= */
+
+function syncMark(env, mutationKey, businessId, profile, store, recordKey) {
+  return env.DB.prepare(`
+    INSERT INTO kp_sync_events (
+      id, mutation_id, business_id, actor_uid,
+      store_name, record_key, action, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'create', ?)
+  `).bind(makeId("sync"), mutationKey, businessId, profile.firebase_uid, store, recordKey, nowISO());
+}
+
+async function paySale(request, env, profile, saleId) {
+  requirePermission(profile, "sales", "create");
+  const body = await readBody(request);
+  const sale = await env.DB.prepare("SELECT * FROM kp_sales WHERE id = ?").bind(saleId).first();
+  if (!sale) return error("Lavant lan pa jwenn.", 404);
+  assertSameBusiness(profile, sale.business_id);
+
+  const header = cleanText(request.headers.get("X-Mutation-ID"), 128);
+  if (!header) return error("X-Mutation-ID obligatwa.");
+  const mutationKey = `pay:${sale.business_id}:${header}`;
+  const done = await env.DB.prepare(
+    "SELECT record_key FROM kp_sync_events WHERE mutation_id = ?"
+  ).bind(mutationKey).first();
+  if (done) return json({ ok: true, duplicate: true });
+
+  const amount = toNumber(body.amount, NaN);
+  if (!Number.isFinite(amount) || amount <= 0) return error("Montan an pa valab.");
+
+  const id = makeId("trans");
+  const timestamp = nowISO();
+  const statements = [
+    guard(env,
+      `SELECT 1 FROM kp_sales WHERE id = ?1 AND cancelled = 0 AND total - paid_amount >= ?2 - 0.001
+       AND NOT EXISTS (SELECT 1 FROM kp_sync_events WHERE mutation_id = ?3)`,
+      saleId, amount, mutationKey),
+    env.DB.prepare("UPDATE kp_sales SET paid_amount = paid_amount + ?, updated_at = ? WHERE id = ?")
+      .bind(amount, timestamp, saleId),
+    env.DB.prepare(`
+      INSERT INTO kp_transactions (
+        id, business_id, type, amount, description,
+        reference, created_by_uid, created_at, updated_at
+      ) VALUES (?, ?, 'sale', ?, ?, ?, ?, ?, ?)
+    `).bind(id, sale.business_id, amount,
+      cleanText(body.note, 500) || `Peman kredi ${sale.receipt_no}`,
+      saleId, profile.firebase_uid, timestamp, timestamp),
+    syncMark(env, mutationKey, sale.business_id, profile, "payments", id),
+    auditStatement(env, { ...profile, business_id: sale.business_id },
+      "CREDIT_PAYMENT", "sale", saleId, { amount })
+  ];
+
+  if (sale.customer_id) {
+    statements.push(env.DB.prepare(
+      "UPDATE kp_customers SET credit = MAX(0, COALESCE(credit, 0) - ?), updated_at = ? WHERE id = ? AND business_id = ?"
+    ).bind(amount, timestamp, sale.customer_id, sale.business_id));
+  }
+
+  if (!(await runGuarded(env, statements))) {
+    return error("Peman an depase rès la oswa lavant lan anile.", 409);
+  }
+  return json({ ok: true });
+}
+
+// Dènye branding lan sere nan kp_audit_logs: pa bezwen nouvo tab.
+async function getBranding(env) {
+  const row = await env.DB.prepare(
+    "SELECT details_json FROM kp_audit_logs WHERE action = 'BRANDING_UPDATED' ORDER BY created_at DESC LIMIT 1"
+  ).first();
+  return json({ ok: true, branding: row ? parseJSON(row.details_json, null) : null });
+}
+
+async function saveBrandingRoute(request, env, profile) {
+  if (!isRoot(profile)) return error("Se Root sèlman ki ka chanje branding.", 403);
+  const body = await readBody(request);
+  const branding = {};
+  for (const field of ["appName", "tagline", "logoUrl", "primaryColor",
+    "secondaryColor", "loginAdYouTubeId", "registerWhatsApp"]) {
+    branding[field] = cleanText(body[field], 500);
+  }
+  if (branding.logoUrl && !branding.logoUrl.startsWith("https://")) {
+    return error("Logo a dwe yon adrès https.");
+  }
+  await writeAudit(env, profile, "BRANDING_UPDATED", "settings", "branding", branding);
+  return json({ ok: true, branding });
+}
+
+async function listAuditLogs(env, profile) {
+  if (!isRoot(profile) && profile.role !== ROLE.PDG) return error("Ou pa gen pèmisyon.", 403);
+  const query = isRoot(profile)
+    ? env.DB.prepare("SELECT * FROM kp_audit_logs ORDER BY created_at DESC LIMIT 200")
+    : env.DB.prepare("SELECT * FROM kp_audit_logs WHERE business_id = ? ORDER BY created_at DESC LIMIT 200")
+        .bind(profile.business_id);
+  const result = await query.all();
+  return json({ ok: true, logs: result.results || [] });
+}
+
+/* =========================
    11. ROUTER PRINCIPAL
 ========================= */
 
@@ -3795,6 +3945,10 @@ async function route(request, env) {
       status: 204,
       headers: corsHeaders(request, env)
     });
+  }
+
+  if (method === "GET" && path === "/api/branding") {
+    return getBranding(env);
   }
 
   if (method === "GET" && path === "/api/health") {
@@ -3827,7 +3981,13 @@ async function route(request, env) {
   const profile = auth.profile;
 
   if (method === "GET" && path === "/api/me") {
-    return meRoute(auth);
+    const me = await (await meRoute(auth)).json();
+    if (profile.business_id) {
+      const biz = await env.DB.prepare("SELECT name FROM kp_businesses WHERE id = ?")
+        .bind(profile.business_id).first();
+      me.user.business_name = biz?.name || null;
+    }
+    return json(me);
   }
 
   /* UTILIZATÈ */
@@ -3867,6 +4027,19 @@ async function route(request, env) {
     ...profile,
     business_id: getBusinessId(profile, url.searchParams.get("business_id"))
   });
+
+  if (path === "/api/branding" && method === "PUT") {
+    return saveBrandingRoute(request, env, profile);
+  }
+
+  if (path === "/api/audit-logs" && method === "GET") {
+    return listAuditLogs(env, profile);
+  }
+
+  const payMatch = path.match(/^\/api\/sales\/([^/]+)\/payment$/);
+  if (payMatch && method === "POST") {
+    return paySale(request, env, profile, decodeURIComponent(payMatch[1]));
+  }
 
   if (path === "/api/businesses" && method === "GET") {
     return listBusinesses(env, profile);
@@ -4037,7 +4210,6 @@ export default {
 
       const status =
         message.includes("Token") ||
-        message.includes("Firebase") ||
         message.includes("otantifye")
           ? 401
           : message.includes("pèmisyon") ||
