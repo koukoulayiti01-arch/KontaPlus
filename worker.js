@@ -1,5 +1,3 @@
-
-
 const APP_NAME = "KontaPlus";
 const ROLE = {
   ROOT: "root",
