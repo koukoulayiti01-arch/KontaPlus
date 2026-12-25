@@ -2731,6 +2731,13 @@ async function createSale(request, env, profile) {
     )
   );
 
+  // Vant a kredi: ajoute rès la sou kont kliyan an.
+  if (customerId && total > paidAmount) {
+    statements.push(env.DB.prepare(
+      "UPDATE kp_customers SET credit = COALESCE(credit, 0) + ?, updated_at = ? WHERE id = ? AND business_id = ?"
+    ).bind(total - paidAmount, timestamp, customerId, businessId));
+  }
+
   if (mutationKey) {
     statements.push(
       guard(env,
@@ -2968,6 +2975,12 @@ async function cancelSale(request, env, profile, saleId) {
         timestamp
       )
     );
+  }
+
+  if (sale.customer_id && Number(sale.total) > Number(sale.paid_amount)) {
+    statements.push(env.DB.prepare(
+      "UPDATE kp_customers SET credit = MAX(0, COALESCE(credit, 0) - ?), updated_at = ? WHERE id = ? AND business_id = ?"
+    ).bind(Number(sale.total) - Number(sale.paid_amount), timestamp, sale.customer_id, sale.business_id));
   }
 
   // Retire lajan lavant lan nan jounal tranzaksyon an.
